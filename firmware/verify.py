@@ -53,6 +53,7 @@ def check_config(path):
     require(targets == {'CONFIG_TARGET_mediatek_filogic_DEVICE_' + DEVICE}, 'not a single TR3000 profile')
     banned = {'CONFIG_PACKAGE_' + p for p in FORBIDDEN} & actual
     require(not banned, f'unwanted packages: {sorted(banned)}')
+    require('CONFIG_RUBY_ENABLE_YJIT' not in actual, 'unexpected Ruby YJIT cross-build')
 
 
 def check_manifest(path):

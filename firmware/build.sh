@@ -37,8 +37,14 @@ make defconfig
 python3 "$root/verify.py" config .config
 make -j"$jobs" download
 if ! make -j"$jobs" V=s >"$work/compile.log" 2>&1; then
+    grep -B 20 -m 1 -E 'make(\[[0-9]+\])?: \*\*\* |^ *ERROR: package/' "$work/compile.log" | cut -c1-500 || :
     grep -E 'error:|fatal:|ERROR:|\*\*\*|No space left|Error [1-9]' "$work/compile.log" | tail -60 | cut -c1-400 || :
     tail -60 "$work/compile.log" | cut -c1-400
     exit 1
 fi
-python3 "$root/verify.py" image "$PWD" "$work/candidate"
+if ! python3 "$root/verify.py" image "$PWD" "$work/candidate"; then
+    output=bin/targets/mediatek/filogic
+    ls -lh "$output"
+    cat "$output"/*.manifest
+    exit 1
+fi
