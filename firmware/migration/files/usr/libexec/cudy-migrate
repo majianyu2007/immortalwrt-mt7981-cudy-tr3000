@@ -1,0 +1,291 @@
+#!/bin/sh
+# Run by 81_cudy_migrate on a trusted sysupgrade config restore, or against
+# a directory tree offline. Never source UCI, init scripts or service state.
+set -eu
+umask 077
+export LC_ALL=C
+case ${1-} in /*) root=${1%/} ;; *) exit 2 ;; esac
+etc=$root/etc
+work=$(mktemp -d "$root/tmp/cudy-migrate.XXXXXX")
+tmp=
+trap 'rm -rf "$work"; if [ -n "$tmp" ]; then rm -f "$tmp"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/config" "$work/empty" "$work/delta"
+
+fail() {
+	echo "cudy-migrate: $1" >&2
+	exit 1
+}
+
+# -P would silently suppress commit. Keep even the committed files in tmpfs
+# until all four APs and both bridges validate. Never put keys in argv.
+uc() { uci -q -c "$work/config" -C "$work/empty" -t "$work/delta" "$@"; }
+get() { uc get "$1" || :; }
+expect() { [ "$(get "$1")" = "$2" ] || fail "unexpected or missing $1"; }
+
+# Copy to the destination filesystem first, retaining modes of custom scripts.
+replace() {
+	local src=$1 dst=$2
+	[ ! -L "$dst" ] || fail "unexpected link: $dst"
+	# Never leave a temporary backup under /etc/config or a hook directory.
+	tmp=$(mktemp "$etc/.cudy-migrate.XXXXXX")
+	cp -p "$src" "$tmp"
+	mv -f "$tmp" "$dst"
+	tmp=
+}
+
+rewrite() {
+	local dst=$root$1
+	[ -f "$dst" ] || return 0
+	[ ! -L "$dst" ] || fail "unexpected link: $1"
+	shift
+	cp -p "$dst" "$work/edit"
+	sed "$@" "$dst" >"$work/edit"
+	cmp -s "$work/edit" "$dst" || replace "$work/edit" "$dst"
+}
+
+radio() {
+	local old=wireless.$1 new=wireless.$2 band=$3 path=$4 width=$5 disabled country channel
+	expect "$old" wifi-device
+	expect "$old.type" mtwifi
+	expect "$old.band" "$band"
+	disabled=$(get "$old.disabled")
+	country=$(get "$old.country")
+	channel=$(get "$old.channel")
+	case $disabled in ''|0|1) ;; *) fail 'invalid radio state' ;; esac
+	case $country in ''|[A-Z][A-Z]|00) ;; *) fail 'invalid country' ;; esac
+	case $channel in ''|auto|[0-9]|[0-9][0-9]|[0-9][0-9][0-9]) ;; *) fail 'invalid channel' ;; esac
+
+	# A previous interrupted attempt may have reached the patched detector.
+	# Only discard its disabled, unconfigured AP, never a user-created radio.
+	if uc get "$new" >/dev/null; then
+		expect "$new.type" mac80211
+		expect "$new.path" "$path"
+		expect "wireless.default_$2.device" "$2"
+		expect "wireless.default_$2.ssid" ImmortalWrt
+		expect "wireless.default_$2.encryption" none
+		expect "wireless.default_$2.disabled" 1
+		uc delete "wireless.default_$2"
+		uc delete "$new"
+	fi
+	uc delete "$old"
+	uc set "$new=wifi-device"
+	uc set "$new.type=mac80211"
+	uc set "$new.path=$path"
+	uc set "$new.band=$band"
+	uc set "$new.htmode=$width"
+	uc set "$new.channel=${channel:-auto}"
+	uc set "$new.country=${country:-CN}"
+	uc set "$new.disabled=${disabled:-0}"
+}
+
+ap() {
+	local section=wireless.$1 old=$2 new=$3 net=$4 iface=$5 key ssid encryption
+	expect "$section" wifi-iface
+	expect "$section.mode" ap
+	expect "$section.device" "$old"
+	expect "$section.network" "$net"
+	[ "$net" = lan ] || expect "$section.isolate" 1
+	ssid=$(get "$section.ssid")
+	key=$(get "$section.key")
+	encryption=$(get "$section.encryption")
+	[ -n "$ssid" ] && [ "${#ssid}" -le 32 ] || fail "invalid SSID: $1"
+	case $encryption in sae|sae-mixed|psk2|psk2+ccmp) ;; *) fail "unsupported encryption: $1" ;; esac
+	if [ "${#key}" = 64 ] && [ "${encryption#psk2}" != "$encryption" ]; then
+		case $key in *[!0-9A-Fa-f]*) fail "invalid PSK: $1" ;; esac
+	else
+		[ "$key" != '<REDACTED>' ] && [ "${#key}" -ge 8 ] && [ "${#key}" -le 63 ] || fail "invalid key: $1"
+	fi
+	# Leave SSID, key, encryption, isolate, hidden and disabled in libuci.
+	uc set "$section.device=$new"
+	uc set "$section.ifname=$iface"
+}
+
+bridge() {
+	local net=$1 name=$2 legacy=$3 dev=$4 i=0 found=
+	expect "network.$net" interface
+	expect "network.$net.proto" static
+	case $(get "network.$net.device") in ''|"$legacy"|"$name") ;; *) fail "unexpected device: $net" ;; esac
+	case $(get "network.$net.ifname") in
+		'') ;;
+		"$legacy") uc delete "network.$net.ifname" ;;
+		*) fail "unexpected ifname: $net" ;;
+	esac
+	while uc get "network.@device[$i]" >/dev/null; do
+		if [ "$(get "network.@device[$i].name")" = "$name" ]; then
+			[ -z "$found" ] || fail "duplicate bridge: $name"
+			found="network.@device[$i]"
+		fi
+		i=$((i + 1))
+	done
+	if [ -n "$found" ]; then
+		expect "$found.type" bridge
+		case $(get "$found.ports") in
+			'') ;;
+			"$legacy") uc delete "$found.ports" ;;
+			*) fail "unexpected wired ports: $name" ;;
+		esac
+	else
+		[ -z "$(get "network.$dev")" ] || fail "conflicting device: $dev"
+		uc set "network.$dev=device"
+		uc set "network.$dev.type=bridge"
+		uc set "network.$dev.name=$name"
+	fi
+	uc set "network.$net.device=$name"
+}
+
+stage_wifi() {
+	[ -s "$etc/config/wireless" ] || return 0
+	cp "$etc/config/wireless" "$work/config/wireless"
+	uc export wireless >/dev/null || fail 'cannot parse wireless'
+	if [ "$(get wireless.MT7981_1_1.type)" != mtwifi ] && [ "$(get wireless.MT7981_1_2.type)" != mtwifi ]; then
+		return 0
+	fi
+	cp "$etc/config/network" "$work/config/network"
+	expect network.lan.proto static
+	expect network.lan.device br-lan
+	bridge guest br-guest ra1 br_guest
+	bridge f50lan br-f50 rax1 br_f50
+	# Filogic 6.12 05-wifi-migrate paths; wifi-detect.uc appends +1 for
+	# the second PHY of this same platform device. Do not wait for kmods.
+	radio MT7981_1_1 radio0 2g platform/soc/18000000.wifi HE20
+	radio MT7981_1_2 radio1 5g platform/soc/18000000.wifi+1 HE80
+	ap default_MT7981_1_1 MT7981_1_1 radio0 lan phy0-ap0
+	ap guest_2g MT7981_1_1 radio0 guest phy0-ap1
+	ap default_MT7981_1_2 MT7981_1_2 radio1 lan phy1-ap0
+	ap f50_5g MT7981_1_2 radio1 f50lan phy1-ap1
+	[ -z "$(get 'wireless.@wifi-device[2]')$(get 'wireless.@wifi-iface[4]')" ] || fail 'unrecognized extra radio or AP'
+	uc commit network
+	uc commit wireless
+	expect network.guest.device br-guest
+	expect network.f50lan.device br-f50
+	expect wireless.radio0.type mac80211
+	expect wireless.radio1.type mac80211
+	migrating=1
+}
+
+# The saved init files are custom, not supplied by an APK. procd enumerates
+# rc.d before uci-defaults. Restore links from literal priorities; respect the
+# disabled-service list emitted by both opkg and APK sysupgrade.
+restore_services() {
+	local disabled=$etc/uci-defaults/10_disable_services service file start stop link
+	[ -f "$disabled" ] || return 0
+	for service in f50-usb2 wan-phy-recover adguard-upstream-watchdog ua3f-bypass-f50 \
+		nwafu-srun-watchdog nwafu-student-watchdog cudy-split cudy-split-rules \
+		cudy-wan-health ts-v6-fast-reject cloudflare-ddns-campus komari-agent uuplugin tailscale; do
+		file=$etc/init.d/$service
+		[ -x "$file" ] && [ ! -L "$file" ] || continue
+		start= stop=
+		if ! grep -Fqx "/etc/init.d/$service disable" "$disabled"; then
+			start=$(sed -n 's/^START=\([0-9][0-9]*\)[[:space:]]*\(#.*\)\{0,1\}$/S\1/p' "$file")
+			stop=$(sed -n 's/^STOP=\([0-9][0-9]*\)[[:space:]]*\(#.*\)\{0,1\}$/K\1/p' "$file")
+			# An unfamiliar third-party script must not strand all four APs.
+			case $start in S[0-9][0-9]|S100) ;; *) echo "cudy-migrate: skipped START: $service" >&2; continue ;; esac
+			case $stop in ''|K[0-9][0-9]) ;; *) echo "cudy-migrate: skipped STOP: $service" >&2; continue ;; esac
+		fi
+		for link in "$etc/rc.d/"[SK][0-9]*"$service"; do
+			[ -L "$link" ] && [ "$(readlink "$link")" = "../init.d/$service" ] || continue
+			case ${link##*/} in "$start$service"|"$stop$service") continue ;; esac
+			rm "$link"
+		done
+		for link in $start $stop; do
+			[ -L "$etc/rc.d/$link$service" ] || ln -s "../init.d/$service" "$etc/rc.d/$link$service"
+		done
+	done
+}
+
+# The old script ran AGH as root. 25.12 jails it as adguardhome: it cannot
+# read a root-only file in /etc/cudy-split or see atomic renames of a file
+# bind-mount. Keep only this generated list in AGH's private config directory.
+migrate_dns() {
+	local yaml=$etc/adguardhome.yaml old=$etc/cudy-split/agh-upstreams.txt
+	local new=$etc/adguardhome/agh-upstreams.txt
+	[ -f "$etc/config/adguardhome" ] || return 0
+	[ -f "$etc/adguardhome/adguardhome.yaml" ] && yaml=$etc/adguardhome/adguardhome.yaml
+	[ -f "$yaml" ] || return 0
+	if [ -s "$old" ] && [ ! -e "$new" ]; then
+		mkdir -p "$etc/adguardhome"
+		replace "$old" "$new"
+	fi
+	if grep -Fq '/etc/cudy-split/agh-upstreams.txt' "$yaml"; then
+		[ -s "$new" ] || fail 'missing DNS upstream list'
+		rewrite "${yaml#"$root"}" -e 's|/etc/cudy-split/agh-upstreams\.txt|/etc/adguardhome/agh-upstreams.txt|g'
+	fi
+	rewrite /usr/sbin/adguard-upstream-mode \
+		-e '/cp "\$WORK\/upstreams" \/etc\/cudy-split\/agh-upstreams\.txt\.new$/a\
+        chgrp adguardhome /etc/adguardhome/agh-upstreams.txt.new\
+        chmod 0640 /etc/adguardhome/agh-upstreams.txt.new
+' -e 's|/etc/cudy-split/agh-upstreams\.txt|/etc/adguardhome/agh-upstreams.txt|g'
+	cp "$etc/config/adguardhome" "$work/config/adguardhome"
+	expect adguardhome.config adguardhome
+	case $(get adguardhome.config.gc) in ''|0) uc set adguardhome.config.gc=50 ;; esac
+	# The pinned init passes this integer directly to GOMEMLIMIT (bytes).
+	case $(get adguardhome.config.memlimit) in ''|0) uc set adguardhome.config.memlimit=134217728 ;; esac
+	uc commit adguardhome
+	replace "$work/config/adguardhome" "$etc/config/adguardhome"
+}
+
+# Never run the vendor RPS hook on mt76, including on a failed conversion.
+rm -f "$etc/hotplug.d/net/25-rax1-rps"
+core=$etc/openclash/core/clash_meta
+if [ -L "$core" ] && [ "$(readlink "$core")" = /rom/etc/openclash/core/clash_meta ]; then
+	rm "$core"
+fi
+for rel in init.d/adguardhome capabilities/adguardhome.json sysctl.d/50-adguardhome.conf uci-defaults/adguardhome; do
+	rom=$root/rom/etc/$rel
+	if [ -f "$rom" ] && [ -f "$etc/$rel" ] && ! cmp -s "$rom" "$etc/$rel"; then
+		replace "$rom" "$etc/$rel"
+	fi
+done
+rewrite /etc/sysupgrade.conf -e '\|^[[:space:]]*/etc/hotplug\.d/net/25-rax1-rps[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/etc/openclash/core/clash_meta[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/lib/preinit/81_cudy_migrate[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/usr/libexec/cudy-migrate[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/etc/init\.d/adguardhome[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/etc/capabilities/adguardhome\.json[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/etc/sysctl\.d/50-adguardhome\.conf[[:space:]]*$|d' \
+	-e '\|^[[:space:]]*/etc/uci-defaults/adguardhome[[:space:]]*$|d'
+for file in /usr/sbin/adguard-upstream-mode /usr/sbin/adguard-upstream-watchdog; do
+	rewrite "$file" -e 's|/etc/adguardhome\.yaml|/etc/adguardhome/adguardhome.yaml|g'
+done
+restore_services
+migrating=0
+stage_wifi
+[ "$migrating" = 1 ] || exit 0
+# mtwifi did not use wpad. Keep the new authenticator enabled independently
+# of the old service list; the individual radio and AP disabled flags survive.
+rewrite /etc/uci-defaults/10_disable_services -e '\|^/etc/init\.d/wpad disable$|d'
+migrate_dns
+
+# nft sees ingress bridges, not Wi-Fi ports. Match plain and backslash-quoted
+# strings (including the awk checks in ua3f-bypass-f50), not arbitrary text.
+for file in /usr/libexec/cudy-split-nft.lua /usr/sbin/cudy-split /usr/sbin/cudy-wan-health \
+	/usr/sbin/ua3f-bypass-f50 /etc/nftables.d/60-cudy-split-guard.nft; do
+	rewrite "$file" -e 's/"ra1\(\\\{0,1\}"\)/"br-guest\1/g' -e 's/"rax1\(\\\{0,1\}"\)/"br-f50\1/g'
+done
+rewrite /www/luci-static/resources/view/status/include/08_bandix_traffic.js \
+	-e "s/'ra0'/'phy0-ap0'/g; s/'rax0'/'phy1-ap0'/g; s/'ra1'/'phy0-ap1'/g; s/'rax1'/'phy1-ap1'/g"
+# A sed range without its closing line would truncate a different revision
+# of the custom LuCI backend. Only change the known iwpriv implementation.
+backend=/usr/share/rpcd/ucode/cudy_overview.uc
+if [ -f "$root$backend" ] && grep -Fq '/usr/sbin/iwpriv ' "$root$backend"; then
+	awk '
+		index($0, "import { access, popen, readfile }") == 1 { imports++ }
+		index($0, "const fd = popen(`/usr/sbin/iwpriv ") { begin = NR; starts++ }
+		index($0, "if (m) res[key] = +m[1];") { finish = NR; ends++ }
+		END { exit !(imports == 1 && starts == 1 && ends == 1 && finish > begin && finish - begin <= 6) }
+	' "$root$backend" || fail 'unsupported LuCI temperature reader'
+fi
+# mt76 exports per-wiphy hwmon temperatures (millidegrees), not iwpriv.
+rewrite "$backend" \
+	-e 's/\\bra1\$/\\bbr-guest$/g' -e "s/'ra0'/'phy0-ap0'/g; s/'rax0'/'phy1-ap0'/g" \
+	-e '/^import { access, popen, readfile }/s/{ access,/{ glob, access,/' \
+	-e '/const fd = popen(`\/usr\/sbin\/iwpriv /,/if (m) res\[key\] = +m\[1\];/c\
+		const sensor = glob(`/sys/class/net/${ifname}/phy80211/hwmon/hwmon*/temp1_input`)[0];\
+		const temp = sensor ? read_num(sensor) : null;\
+		if (temp != null) res[key] = temp / 1000;
+'
+# Wireless is the completion marker: a power cut before this final rename
+# leaves the original mtwifi source intact for the next boot.
+replace "$work/config/network" "$etc/config/network"
+replace "$work/config/wireless" "$etc/config/wireless"

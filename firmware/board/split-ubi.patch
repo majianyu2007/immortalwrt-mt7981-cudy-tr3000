@@ -1,0 +1,160 @@
+--- a/target/linux/mediatek/image/filogic.mk
++++ b/target/linux/mediatek/image/filogic.mk
+@@ -1368,25 +1368,18 @@
+ define Device/cudy_tr3000-v1-ubootmod
+   DEVICE_VENDOR := Cudy
+   DEVICE_MODEL := TR3000
+-  DEVICE_VARIANT := v1 (OpenWrt U-Boot layout)
++  DEVICE_VARIANT := v1 ubi 122M (split UBI)
+   DEVICE_DTS := mt7981b-cudy-tr3000-v1-ubootmod
+   DEVICE_DTS_DIR := ../dts
+-  DEVICE_PACKAGES := kmod-usb3 kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware automount
++  DEVICE_PACKAGES := kmod-usb3 kmod-mt7915e kmod-mt7981-firmware mt7981-wo-firmware
+   UBINIZE_OPTS := -E 5
+   BLOCKSIZE := 128k
+   PAGESIZE := 2048
++  IMAGE_SIZE := 114688k
+   KERNEL_IN_UBI := 1
+-  UBOOTENV_IN_UBI := 1
+-  IMAGES := sysupgrade.itb
+-  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
+-  KERNEL := kernel-bin | gzip
+-  KERNEL_INITRAMFS := kernel-bin | lzma | \
+-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
+-  IMAGE/sysupgrade.itb := append-kernel | \
+-	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | append-metadata
+-  ARTIFACTS := preloader.bin bl31-uboot.fip
+-  ARTIFACT/preloader.bin := mt7981-bl2 cudy-ddr3
+-  ARTIFACT/bl31-uboot.fip := mt7981-bl31-uboot cudy_tr3000-v1
++  FILESYSTEMS := squashfs
++  IMAGES := sysupgrade.bin
++  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata | check-size
+ endef
+ TARGET_DEVICES += cudy_tr3000-v1-ubootmod
+ 
+--- a/target/linux/mediatek/dts/mt7981b-cudy-tr3000-v1-ubootmod.dts
++++ b/target/linux/mediatek/dts/mt7981b-cudy-tr3000-v1-ubootmod.dts
+@@ -4,21 +4,23 @@
+ #include "mt7981b-cudy-tr3000-v1.dtsi"
+ 
+ / {
+-	model = "Cudy TR3000 v1 (OpenWrt U-Boot layout)";
++	model = "Cudy TR3000 v1 ubi 122M";
+ 	compatible = "cudy,tr3000-v1-ubootmod", "mediatek,mt7981";
+ };
+ 
+-&chosen {
+-	bootargs = "root=/dev/fit0 rootwait";
+-	rootdisk = <&ubi_rootdisk>;
++&spi_nand {
++	spi-cal-enable;
++	spi-cal-mode = "read-data";
++	spi-cal-datalen = <7>;
++	spi-cal-data = /bits/ 8 <0x53 0x50 0x49 0x4E 0x41 0x4E 0x44>;
++	spi-cal-addrlen = <5>;
++	spi-cal-addr = /bits/ 32 <0x0 0x0 0x0 0x0 0x0>;
++
++	mediatek,nmbm;
++	mediatek,bmt-max-ratio = <1>;
++	mediatek,bmt-max-reserved-blocks = <64>;
+ };
+ 
+ &ubi {
+ 	reg = <0x5c0000 0x7a40000>;
+-
+-	volumes {
+-		ubi_rootdisk: ubi-volume-fit {
+-			volname = "fit";
+-		};
+-	};
+ };
+--- a/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
++++ b/target/linux/mediatek/filogic/base-files/lib/upgrade/platform.sh
+@@ -129,7 +129,6 @@
+ 	creatlentem,clt-r30b1-ubi|\
+ 	cudy,m3000-v1-ubootmod|\
+ 	cudy,m3000-v2-yt8821-ubootmod|\
+-	cudy,tr3000-v1-ubootmod|\
+ 	cudy,wbr3000uax-v1-ubootmod|\
+ 	cudy,wr3000e-v1-ubootmod|\
+ 	cudy,wr3000s-v1-ubootmod|\
+@@ -299,6 +298,7 @@
+ 		nand_do_flash_file "$1" || nand_do_upgrade_failed
+ 		nand_do_upgrade_success
+ 		;;
++	cudy,tr3000-v1-ubootmod|\
+ 	tplink,fr365-v1)
+ 		CI_UBIPART="ubi"
+ 		CI_KERNPART="kernel"
+@@ -378,7 +378,6 @@
+ 	creatlentem,clt-r30b1-ubi|\
+ 	cudy,m3000-v1-ubootmod|\
+ 	cudy,m3000-v2-yt8821-ubootmod|\
+-	cudy,tr3000-v1-ubootmod|\
+ 	cudy,wbr3000uax-v1-ubootmod|\
+ 	cudy,wr3000e-v1-ubootmod|\
+ 	cudy,wr3000s-v1-ubootmod|\
+@@ -420,6 +419,25 @@
+ 	zyxel,ex5601-t0-ubootmod)
+ 		fit_check_image "$1"
+ 		return $?
++		;;
++	cudy,tr3000-v1-ubootmod)
++		# The upstream single-volume ITB shares this board ID and also
++		# passes nand_do_platform_check. Require our sorted split tar.
++		local dir="sysupgrade-${board//,/_}" members kernel
++		members="$(tar tf "$1")" || return 74
++		[ "$members" = "$(printf '%s\n' "$dir/" "$dir/CONTROL" "$dir/kernel" "$dir/root")" ] &&
++			[ "$(tar xOf "$1" "$dir/CONTROL")" = "BOARD=${board//,/_}" ] &&
++			[ "$(identify_tar "$1" cat "$dir/root")" = squashfs ] || {
++			echo "Expected split kernel and squashfs for $board"
++			return 74
++		}
++		nand_do_platform_check "$board" "$1" || return 74
++		kernel="$(mktemp)" || return 74
++		if ! tar xOf "$1" "$dir/kernel" > "$kernel" || ! fit_check_image "$kernel"; then
++			rm -f "$kernel"
++			return 74
++		fi
++		rm -f "$kernel"
+ 		;;
+ 	creatlentem,clt-r30b1|\
+ 	creatlentem,clt-r30b1-112m|\
+--- a/package/boot/uboot-mediatek/Makefile
++++ b/package/boot/uboot-mediatek/Makefile
+@@ -399,17 +399,6 @@
+   DEPENDS:=+trusted-firmware-a-mt7981-cudy-ddr3
+ endef
+ 
+-define U-Boot/mt7981_cudy_tr3000-v1
+-  NAME:=Cudy TR3000 v1
+-  BUILD_SUBTARGET:=filogic
+-  BUILD_DEVICES:=cudy_tr3000-v1-ubootmod
+-  UBOOT_CONFIG:=mt7981_cudy_tr3000-v1
+-  UBOOT_IMAGE:=u-boot.fip
+-  BL2_BOOTDEV:=cudy-ddr3
+-  BL2_SOC:=mt7981
+-  DEPENDS:=+trusted-firmware-a-mt7981-cudy-ddr3
+-endef
+-
+ define U-Boot/mt7981_cudy_wbr3000uax-v1
+   NAME:=Cudy WBR3000UAX v1
+   BUILD_SUBTARGET:=filogic
+@@ -1433,7 +1422,6 @@
+ 	mt7981_creatlentem_clt-r30b1-ubi \
+ 	mt7981_cudy_m3000-v1 \
+ 	mt7981_cudy_m3000-v2-yt8821 \
+-	mt7981_cudy_tr3000-v1 \
+ 	mt7981_cudy_wbr3000uax-v1 \
+ 	mt7981_cudy_wr3000e-v1 \
+ 	mt7981_cudy_wr3000s-v1 \
+--- a/package/boot/uboot-tools/uboot-envtools/files/mediatek_filogic
++++ b/package/boot/uboot-tools/uboot-envtools/files/mediatek_filogic
+@@ -32,7 +32,6 @@
+ creatlentem,clt-r30b1-ubi|\
+ cudy,m3000-v1-ubootmod|\
+ cudy,m3000-v2-yt8821-ubootmod|\
+-cudy,tr3000-v1-ubootmod|\
+ cudy,wbr3000uax-v1-ubootmod|\
+ cudy,wr3000e-v1-ubootmod|\
+ cudy,wr3000s-v1-ubootmod|\

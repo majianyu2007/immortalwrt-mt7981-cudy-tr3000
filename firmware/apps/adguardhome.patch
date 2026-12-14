@@ -1,0 +1,42 @@
+--- adguardhome.defaults
++++ adguardhome.defaults
+@@ -22,13 +22,21 @@
+ }
+ 
+-if [ -f "$OLD_CONFIG_NEW_OPT_FILE" ] && [ "$OLD_CONFIG_NEW_OPT_FILE" != "$NEW_CONFIG_FILE" ]; then
+-	echo "Old AdGuard Home config found in '$OLD_CONFIG_NEW_OPT_FILE'"
++# The old option overrides config_file in the init script. Never move a
++# legacy backup over a newer YAML, or reset a user-selected destination.
++case "$OLD_CONFIG_NEW_OPT_FILE" in
++	''|"$NEW_CONFIG_FILE") ;;
++	/etc/adguardhome.yaml) OLD_CONFIG_NEW_OPT_FILE='' ;;
++	*) exit 0 ;;
++esac
++if [ -e "$NEW_CONFIG_FILE" ] || [ -L "$NEW_CONFIG_FILE" ]; then
++	[ -f "$NEW_CONFIG_FILE" ] || exit 1
++	if [ "$OLD_CONFIG_FILE" = /etc/adguardhome.yaml ]; then
++		uci set adguardhome.config.config_file="$NEW_CONFIG_FILE" || exit 1
++		uci -q delete adguardhome.config.config
++		uci commit adguardhome || exit 1
++	fi
++	exit 0
++fi
+ 
+-	USER=$(uci -q get adguardhome.config.user)
+-	USER=${USER:-adguardhome}
+-
+-	echo "AdGuard Home config is stored in a non-default path."
+-	echo "Ensure configured service user '$USER' can access it."
+-
+-elif [ -f "$OLD_CONFIG_FILE" ] && [ "$OLD_CONFIG_FILE" != "$NEW_CONFIG_FILE" ]; then
++if [ -f "$OLD_CONFIG_FILE" ] && [ "$OLD_CONFIG_FILE" != "$NEW_CONFIG_FILE" ]; then
+ 	echo "Old AdGuard Home config found in '$OLD_CONFIG_FILE'"
+@@ -49,4 +57,7 @@
+ 		[ -d "$NEW_CONFIG_DIR" ] || mkdir -m 0700 -p "$NEW_CONFIG_DIR"
+-		mv "$OLD_CONFIG_FILE" "$NEW_CONFIG_FILE"
++		mv "$OLD_CONFIG_FILE" "$NEW_CONFIG_FILE" || exit 1
++		if [ "$OLD_CONFIG_FILE" = /etc/adguardhome.yaml ]; then
++			ln -s "$NEW_CONFIG_FILE" "$OLD_CONFIG_FILE" || exit 1
++		fi
+ 		chown -R "$USER":"$GROUP" "$NEW_CONFIG_DIR"
+ 		CUR_CONFIG_FILE="$NEW_CONFIG_FILE"

@@ -8,6 +8,10 @@ on:
     types: [ "Source Code Update" ]
   workflow_dispatch:
     inputs:
+      mt76:
+        description: '仅构建 25.12 TR3000 122M mt76 候选版，忽略所有旧版参数，不发布'
+        type: boolean
+        default: false
       device:
         description: '编译设备型号'
         required: true
@@ -59,9 +63,15 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
+  candidate:
+    if: inputs.mt76 == true
+    permissions:
+      contents: read
+    uses: ./.github/workflows/tr3000-25.12.yml
+
   menuconfig:
     name: ⚙️ Menuconfig & Push
-    if: github.event.inputs.ssh == 'true' && github.event.inputs.device != 'all'
+    if: inputs.mt76 != true && github.event.inputs.ssh == 'true' && github.event.inputs.device != 'all'
     runs-on: ubuntu-22.04
     steps:
       - name: 🙌 Checkout
@@ -143,7 +153,7 @@ jobs:
   build:
     name: 🔨 Build Firmware
     needs: menuconfig
-    if: always() && (needs.menuconfig.result == 'success' || needs.menuconfig.result == 'skipped')
+    if: always() && inputs.mt76 != true && (needs.menuconfig.result == 'success' || needs.menuconfig.result == 'skipped')
     runs-on: ubuntu-22.04
     
     steps:

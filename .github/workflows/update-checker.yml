@@ -1,59 +1,27 @@
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-#
-# File: .github/workflows/update-checker.yml
-# Description: Source code update checker
-#
-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-
-name: Update Checker
-
-env:
-  REPO_URL: https://github.com/padavanonly/immortalwrt-mt798x-6.6
-  REPO_BRANCH: openwrt-24.10-6.6
-
+name: Check pinned 25.12 sources (report only)
 on:
   workflow_dispatch:
   schedule:
-    - cron: 0 0 1 * *
-
+    - cron: '0 0 1 * *'
+permissions:
+  contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
-      - name: Get Commit Hash
-        id: getHash
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compare maintained branches without dispatching builds or releases
         run: |
-          git clone --depth 1 $REPO_URL -b $REPO_BRANCH .
-          echo "commitHash=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
-
-      - name: Compare Commit Hash
-        id: cacheHash
-        uses: actions/cache@v3
-        with:
-          path: .commitHash
-          key: commitHash_${{ steps.getHash.outputs.commitHash }}
-
-      - name: Save New Commit Hash
-        if: steps.cacheHash.outputs.cache-hit != 'true'
-        run: |
-          echo ${{ steps.getHash.outputs.commitHash }} | tee .commitHash
-
-      - name: Trigger build
-        if: steps.cacheHash.outputs.cache-hit != 'true'
-        uses: peter-evans/repository-dispatch@v2
-        with:
-          token: ${{ github.token }}
-          event-type: Source Code Update
-          client-payload: '{"device": "all", "repo": "https://github.com/padavanonly/immortalwrt-mt798x-6.6", "release": "true"}'
-          
-      - name: Delete workflow runs
-        uses: Mattraks/delete-workflow-runs@v2
-        with:
-          retain_days: 0
-          keep_minimum_runs: 2
+          set -euo pipefail
+          while read -r repo locked; do
+            [[ -n $repo && $repo != \#* ]] || continue
+            head=$(git ls-remote --exit-code "https://github.com/$repo.git" refs/heads/openwrt-25.12 | cut -f1)
+            if [[ $head != "$locked" ]]; then
+              echo "- [$repo](https://github.com/$repo/compare/$locked...$head) needs review" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $repo: unchanged" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < firmware/versions.lock

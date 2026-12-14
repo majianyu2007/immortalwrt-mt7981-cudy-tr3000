@@ -6,7 +6,30 @@
 
 ---
 
-## immortalwrt 源码
+## TR3000 v1 128M / 122M 分卷：25.12 候选版
+
+`TR3000 122M · 25.12 mt76 (candidate only)` 只接受手动触发，不发布 Release，不连接设备。源码和 feeds 提交固定在 `firmware/versions.lock`，第三方源码和二进制另外校验 SHA-256。软件使用 APK、mt76/mt7915e、wpad-openssl，保留精简 Tailscale，不预装 OpenClash 核心。全新初始化的无线默认关闭。
+
+新工作流未进入默认分支时，从已有的 `ImmortalWrt Builder` 选择本开发分支，勾选 `mt76`。这一路径跳过旧版编译、发布和历史清理。
+
+本地构建需 Linux、区分大小写的文件系统及工作流所列依赖。使用两个不存在的工作目录：
+```sh
+python3 -B firmware/test_verify.py
+bash firmware/test-uci.sh "$PWD/uci-work"
+bash firmware/build.sh "$PWD/build-2512"
+```
+
+只有实际镜像通过配置、软件包清单、设备树、FIT、SquashFS 与容量检查后才生成 `candidate/`。它不是实机验收通过的发行版。仅保留 `kernel`、`rootfs`、`rootfs_data` 分卷布局；不适用原厂版、112M、256M 或上游单 FIT 版本。没有自动回滚或引导程序更新。
+
+**首次迁移不是直接上传 BIN。** 当前 24.10 的 FIT 升级脚本依赖不存在的 `chosen/rootdisk`。候选目录内有一个绑定同批次 BIN 摘要的 `cudy-first-hop` IPK，供旧版 LuCI 一次性使用，不安装进新固件。它增加升级检查和配置备份清单，不替换原包文件。安装后如取消升级，先在旧版软件包管理器卸载该 IPK 即可撤销。后续同布局版本使用新版原生升级入口。
+
+首次升级前须另行核对旧系统指纹、备份实际大小和完整性、加密离机备份、旧镜像及有线恢复入口。只支持标准“保留配置”，不能强刷、整层覆盖、恢复其他设备的配置或将私人备份上传到 Actions。定制脚本及账号由本机保留清单迁移，不在镜像内；重置后不会重新生成它们。重启后检查系统日志及 `cudy-upgrade-health`，仍需现场验证四个无线网络、校园三路、DNS、F50 隔离和远程访问。失败时通过已验证的有线恢复入口装回原布局固件，恢复匹配的私人备份。
+
+---
+
+## 旧版 24.10 工作流（不用于上面的候选版）
+
+### immortalwrt 源码
 
 编译自 https://github.com/padavanonly/immortalwrt-mt798x-6.6 ，兼容 Cudy Tr3000 128M 新 flash
 

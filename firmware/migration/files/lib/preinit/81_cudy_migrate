@@ -1,0 +1,14 @@
+# 80_mount_root has unpacked sysupgrade.tgz. procd has not yet enumerated
+# rc.d (including S01f50-usb2) or triggered S10boot/ieee80211 wifi config.
+cudy_migrate() {
+	[ -f /sysupgrade.tgz ] || [ -f /tmp/sysupgrade.tar ] ||
+		[ -f /etc/uci-defaults/10_disable_services ] ||
+		[ "$(uci -q get wireless.MT7981_1_1.type)" = mtwifi ] || return 0
+
+	# Do not execute a saved copy from the backup, even after an interrupted boot.
+	if ! /bin/sh /rom/usr/libexec/cudy-migrate /; then
+		echo 'cudy-migrate: migration incomplete; inspect retained configuration over wired LAN' >/dev/kmsg
+	fi
+}
+
+[ "$INITRAMFS" = 1 ] || boot_hook_add preinit_main cudy_migrate

@@ -1,0 +1,7 @@
+# repository, openwrt-25.12 commit (no moving refs during builds)
+immortalwrt/immortalwrt 718b8893212cf03a14e027f77668804df3d1949c
+immortalwrt/packages 549197cb3be7e3c6ebd9bed6fe3723bdb8ab5e7e
+immortalwrt/luci 4b4ebd805036409f37529d20c604cd795fa762b8
+openwrt/routing bfe1c696846e6c5bf69df97d155f639879cf9729
+openwrt/telephony c58ec5a6703966dcccb53d0919698c8aba3a9ef5
+openwrt/video 094bf58da6682f895255a35a84349a79dab4bf95
