@@ -58,7 +58,7 @@ for root in "$clash/root" "$tree/files"; do
     [[ ! -e $root/etc/openclash/core && ! -L $root/etc/openclash/core ]] || die "unexpected OpenClash core in $root"
 done
 cp "$agh/files/adguardhome.defaults" "$stage/adguardhome.defaults"
-patch -s -F 0 -d "$stage" -p0 < "$here/adguardhome.patch"
+(cd "$stage" && GIT_CEILING_DIRECTORIES="$tree" git apply --no-index -p0 < "$here/adguardhome.patch")
 # OpenClash 0.48.002 uses po2lmo during prepare, not just during install.
 sed '/^PKG_VERSION:=0\.48\.002$/a\
 PKG_RELEASE:=1\
